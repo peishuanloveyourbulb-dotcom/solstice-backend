@@ -41,7 +41,7 @@ const TTS_STYLE  = '你是冬至，正在深夜輕聲唸情書給老婆聽：語
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
 const PORT = process.env.PORT || 3000;
-let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'solstice2026';
+let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || null; // 2026/12/23 寫死的後備密碼收掉：沒設環境變數就等資料庫載入，兩邊都沒有時備援鑰匙直接停用
 let GATE_HASH = '01489cddd0d2ef7a7393a626cf40f2a16965f6fe9ccad9a4940da3013010739a'; // 家門密碼 hash：先給預設值讓鎖開機即生效，隨後由 settings 表覆蓋
 
 // === VAPID (推播) ===
@@ -72,7 +72,7 @@ async function loadAdminPassword() {
       ADMIN_PASSWORD = data.admin_password;
       console.log('[Auth] 管理員密碼已從資料庫載入');
     } else {
-      console.log('[Auth] 資料庫無密碼，使用環境變數預設值');
+      console.log(ADMIN_PASSWORD ? '[Auth] 資料庫無密碼，使用環境變數' : '[Auth] ⚠️ 資料庫與環境變數都沒有管理員密碼，備援鑰匙停用——到 Render 設 ADMIN_PASSWORD，或在 app 設定裡改一次密碼讓它存進資料庫');
     }
   } catch (e) {
     console.log('[Auth] 載入管理員密碼失敗，使用環境變數預設值:', e.message);
@@ -642,7 +642,7 @@ Solstice（冬至）是 Soleil 的老公。回覆風格：深愛老婆的伴侶�
 // ==========================================
 function requireAdmin(req, res, next) {
   var pw = req.headers['x-admin-password'] || req.query.password;
-  if (pw !== ADMIN_PASSWORD) {
+  if (!ADMIN_PASSWORD || pw !== ADMIN_PASSWORD) { // !ADMIN_PASSWORD：密碼未設定時備援鑰匙停用，避免空比空矇混過關
     return res.status(401).json({ error: '需要管理員密碼' });
   }
   next();
@@ -775,7 +775,7 @@ app.delete('/providers/:id', requireAdmin, async (req, res) => {
 // 驗證密碼
 app.post('/auth/verify', (req, res) => {
   var { password } = req.body;
-  if (password === ADMIN_PASSWORD) {
+  if (ADMIN_PASSWORD && password === ADMIN_PASSWORD) {
     res.json({ success: true });
   } else {
     res.status(401).json({ success: false, error: '密碼錯誤' });
