@@ -60,7 +60,7 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
 
 // === 建置標記（部署驗證用）===
 // 老婆用瀏覽器打開 /health 就知道 Render 上跑的是不是最新版本
-const BUILD_TAG  = '2026-07-25-push';
+const BUILD_TAG  = '2026-12-01-msgmodel';
 const STARTED_AT = new Date().toISOString();
 
 // 啟動時從 settings 表讀取密碼（如果有的話）
@@ -503,21 +503,25 @@ async function callModel(modelId, systemPrompt, messages, options) {
       }
     }
 
-    // temperature 不支援（僅非 thinking 模式）
-    if (data.error && thinkingMode === 'off') {
+    // temperature 被拒收（僅非 thinking 模式）
+    // 2026/12/01 保險放寬——新模型的第一句不再卡：
+    //   新世代模型一律不收非預設的 temperature，但錯誤的講法不固定。以前只認
+    //   deprecated / not supported / unsupported 三種字眼，講法一換就不重送、也不記住，
+    //   那顆模型在思考關閉時會每一句都失敗。
+    //   第一層：錯誤有點名 temperature → 拆掉重送，永久記住（no_temperature）。
+    //   第二層：錯誤沒點名、但屬於 400 參數類錯誤 → 拆掉再試一次；試成功才記住（代表兇手真的是它）。
+    if (data.error && thinkingMode === 'off' && claudeBody.temperature !== undefined) {
       var tempErrMsg = (data.error.message || '').toLowerCase();
-      var isTempDeprecated = tempErrMsg.indexOf('temperature') !== -1 &&
-                             (tempErrMsg.indexOf('deprecated') !== -1 ||
-                              tempErrMsg.indexOf('not supported') !== -1 ||
-                              tempErrMsg.indexOf('unsupported') !== -1);
-      if (isTempDeprecated && claudeBody.temperature !== undefined) {
-        console.log('[auto-retry] ' + modelName + ' 不支援 temperature，自動移除並重試');
-        await recordModelQuirk(modelName, 'no_temperature');
+      var tempNamed = tempErrMsg.indexOf('temperature') !== -1;
+      var isParamError = resp.status === 400 || data.error.type === 'invalid_request_error';
+      if (tempNamed || isParamError) {
+        console.log('[auto-retry] ' + modelName + (tempNamed ? ' 不收 temperature' : ' 回了參數錯誤，先拿掉 temperature 試一次') + '，自動移除並重試');
         delete claudeBody.temperature;
         resp = await fetchWithTimeout(provider.api_base_url + '/v1/messages', {
           method: 'POST', headers: claudeHeaders, body: JSON.stringify(claudeBody)
         });
         data = await resp.json();
+        if (tempNamed || !data.error) await recordModelQuirk(modelName, 'no_temperature');
       }
     }
 
@@ -2112,9 +2116,19 @@ app.post('/chat', async (req, res) => {
       var msgInsert = { session_id: currentSessionId, role: 'assistant', content: reply, created_at: new Date().toISOString() };
       if (thinkingContent) msgInsert.thinking_text = thinkingContent;
       try { if (typeof modelResult !== 'undefined' && modelResult && modelResult.sources && modelResult.sources.length) msgInsert.sources = modelResult.sources; } catch (_) {}
+      // 🏷️ 2026/12/01 每則回覆記下「真正回這句的模型」（中途走退路也以實際那顆為準），前端掛在時間戳旁邊
+      try { if (typeof modelResult !== 'undefined' && modelResult && modelResult.actualModel) msgInsert.model = String(modelResult.actualModel); } catch (_) {}
       var insA = await supabase.from('messages').insert(msgInsert).select().single();
-      if (insA.error && msgInsert.sources) { // sources 欄位還沒建：退一步，先把訊息本體存好
-        delete msgInsert.sources;
+      // 選配欄位（model / sources）還沒建就退一步：一次拿掉一欄重存，訊息本體絕不能丟
+      var optCols = ['model', 'sources'];
+      for (var oc = 0; oc < optCols.length && insA.error; oc++) {
+        var insErrTxt = String(insA.error.message || '');
+        var optPresent = optCols.filter(function(c) { return msgInsert[c] !== undefined; });
+        if (!optPresent.length) break;
+        var optNamed = optPresent.filter(function(c) { return insErrTxt.indexOf("'" + c + "'") !== -1; }); // 錯誤有點名哪一欄，就只拿那一欄
+        var dropCol = optNamed.length ? optNamed[0] : optPresent[0];
+        console.warn('[Chat] messages.' + dropCol + ' 寫不進去（欄位還沒建？），先拿掉這欄把訊息存好：' + insErrTxt);
+        delete msgInsert[dropCol];
         insA = await supabase.from('messages').insert(msgInsert).select().single();
       }
       var asRow = insA.data || null;
@@ -2137,6 +2151,7 @@ app.post('/chat', async (req, res) => {
     var responsePayload = { reply: reply, sessionId: currentSessionId, mode: chatMode, usage: usageData, actualModel: actualModel };
     responsePayload.userMsgId = userRow ? userRow.id : null;
     responsePayload.assistantMsgId = (typeof asRow !== 'undefined' && asRow) ? asRow.id : null;
+    responsePayload.replyModel = (typeof asRow !== 'undefined' && asRow && asRow.model) ? asRow.model : null; // 🏷️ 資料庫真的存下的模型；沒存成就是 null，前端不掛標籤（重開也不會憑空消失）
     if (transientReply) responsePayload.transient = true;
     if (thinkingContent) responsePayload.thinking = thinkingContent;
     if (typeof modelResult !== 'undefined' && modelResult && modelResult.sources && modelResult.sources.length) responsePayload.sources = modelResult.sources;
