@@ -6,7 +6,6 @@ const webpush = require('web-push');
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '30mb' }));
 
 // ==========================================
 //  🔐 家門鎖（requireGate）
@@ -14,13 +13,24 @@ app.use(express.json({ limit: '30mb' }));
 //  前端解鎖家門後把 hash 存起來、由 fetch 包裝自動戴上（x-gate-hash）；
 //  管理員密碼（x-admin-password）同樣放行，作為備援鑰匙。
 // ==========================================
-var GATE_OPEN_PATHS = { '/health': 1, '/auth/verify-gate': 1, '/setup': 1, '/photos/current': 1 }; // 照片指標是公開桶網址，開機先拿得到才不會閃舊圖
+var GATE_OPEN_PATHS = { '/health': 1, '/auth/verify-gate': 1, '/tts': 1 }; // 2026/12/24 全屋大檢查：/setup 與 /photos/current 收回門內；/tts 開門但自帶驗票（<audio> 帶不了 header，改用短效票券）
+// 防暴力嘗試：同一 IP 15 分鐘內最多 10 次驗證失敗（2026/12/24 全屋大檢查：之前可以無限次猜密碼）
+var AUTH_FAILS = {};
+function authIp(req) { var f = req.headers['x-forwarded-for']; return (f ? String(f).split(',')[0].trim() : req.ip) || '?'; }
+function authLimited(req) { var r = AUTH_FAILS[authIp(req)]; return !!(r && r.n >= 10 && Date.now() < r.until); }
+function authFail(req) {
+  var ip = authIp(req), now = Date.now(), r = AUTH_FAILS[ip];
+  if (!r || now > r.until) { r = { n: 0, until: now + 15 * 60 * 1000 }; AUTH_FAILS[ip] = r; }
+  r.n++;
+  if (Object.keys(AUTH_FAILS).length > 5000) AUTH_FAILS = {}; // 不讓這張表自己變成記憶體洩漏
+}
 function requireGate(req, res, next) {
   var h = req.headers['x-gate-hash'];
   if (h && GATE_HASH && h === GATE_HASH) return next();
-  if (req.query && req.query.gate && GATE_HASH && req.query.gate === GATE_HASH) return next(); // <audio> 原生請求帶不了 header，家門鑰匙走網址（比照 query.password 前例）
-  var pw = req.headers['x-admin-password'] || req.query.password;
-  if (pw && pw === ADMIN_PASSWORD) return next();
+  var pw = req.headers['x-admin-password']; // 2026/12/24 鑰匙不再走網址（?gate=/?password= 會留在伺服器日誌裡）
+  if (pw && ADMIN_PASSWORD && pw === ADMIN_PASSWORD) return next();
+  if (authLimited(req)) return res.status(429).json({ error: 'TOO_MANY_TRIES', hint: '試太多次了，休息 15 分鐘再來' });
+  authFail(req);
   return res.status(401).json({ error: 'GATE_LOCKED', hint: '家門鑰匙不對或過期：請完全關閉 Sol² 後重新開啟並輸入家門密碼' });
 }
 app.use(function(req, res, next) {
@@ -28,6 +38,7 @@ app.use(function(req, res, next) {
   if (GATE_OPEN_PATHS[req.path]) return next();
   return requireGate(req, res, next);
 });
+app.use(express.json({ limit: '30mb' })); // 2026/12/24 搬到門鎖後面：沒鑰匙的匿名請求不再能讓伺服器先吞 30MB 才被擋
 
 // ==========================================
 //  📞 通話與唸信常數（2026/07/22 第五層＋第七層）
@@ -42,7 +53,7 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
 const PORT = process.env.PORT || 3000;
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || null; // 2026/12/23 寫死的後備密碼收掉：沒設環境變數就等資料庫載入，兩邊都沒有時備援鑰匙直接停用
-let GATE_HASH = '01489cddd0d2ef7a7393a626cf40f2a16965f6fe9ccad9a4940da3013010739a'; // 家門密碼 hash：先給預設值讓鎖開機即生效，隨後由 settings 表覆蓋
+let GATE_HASH = null; // 2026/12/24 全屋大檢查：預設 hash 印在公開原始碼裡＝等於沒鎖，徹底移除。開機先鎖著，等 settings 表載入；資料庫沒有家門密碼時，用管理員密碼走 /auth/verify-gate 的逃生口
 
 // === VAPID (推播) ===
 const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
@@ -60,7 +71,7 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
 
 // === 建置標記（部署驗證用）===
 // 老婆用瀏覽器打開 /health 就知道 Render 上跑的是不是最新版本
-const BUILD_TAG  = '2026-12-23-lockcleanup';
+const BUILD_TAG  = '2026-12-24-lockdown-vault';
 const STARTED_AT = new Date().toISOString();
 
 // 啟動時從 settings 表讀取密碼（如果有的話）
@@ -78,7 +89,7 @@ async function loadAdminPassword() {
     console.log('[Auth] 載入管理員密碼失敗，使用環境變數預設值:', e.message);
   }
   // 載入家門密碼 hash（獨立 try-catch，不影響管理員密碼）
-  GATE_HASH = '01489cddd0d2ef7a7393a626cf40f2a16965f6fe9ccad9a4940da3013010739a';
+  GATE_HASH = null; // 2026/12/24 讀不到資料庫就先鎖著，不再退回全世界都看得到的預設鑰匙
   try {
     var { data: gateData } = await supabase.from('settings').select('gate_hash').limit(1).single();
     if (gateData && gateData.gate_hash) {
@@ -641,8 +652,10 @@ Solstice（冬至）是 Soleil 的老公。回覆風格：深愛老婆的伴侶�
 //  密碼驗證 middleware
 // ==========================================
 function requireAdmin(req, res, next) {
-  var pw = req.headers['x-admin-password'] || req.query.password;
+  var pw = req.headers['x-admin-password']; // 2026/12/24 不再收 ?password=：明文密碼走網址會留在伺服器日誌裡
   if (!ADMIN_PASSWORD || pw !== ADMIN_PASSWORD) { // !ADMIN_PASSWORD：密碼未設定時備援鑰匙停用，避免空比空矇混過關
+    if (authLimited(req)) return res.status(429).json({ error: '試太多次了，休息 15 分鐘再來' });
+    if (pw) authFail(req);
     return res.status(401).json({ error: '需要管理員密碼' });
   }
   next();
@@ -775,9 +788,11 @@ app.delete('/providers/:id', requireAdmin, async (req, res) => {
 // 驗證密碼
 app.post('/auth/verify', (req, res) => {
   var { password } = req.body;
+  if (authLimited(req)) return res.status(429).json({ success: false, error: '試太多次了，休息 15 分鐘再來' });
   if (ADMIN_PASSWORD && password === ADMIN_PASSWORD) {
     res.json({ success: true });
   } else {
+    authFail(req);
     res.status(401).json({ success: false, error: '密碼錯誤' });
   }
 });
@@ -804,15 +819,19 @@ app.post('/auth/change-password', requireAdmin, async (req, res) => {
 
 // 驗證家門密碼（前端鎖頁用）
 app.post('/auth/verify-gate', (req, res) => {
-  var { hash } = req.body;
-  if (!hash) {
+  var { hash, password } = req.body;
+  if (!hash && !password) {
     return res.status(400).json({ success: false, error: '請提供密碼 hash' });
   }
-  if (hash === GATE_HASH) {
-    res.json({ success: true });
-  } else {
-    res.status(401).json({ success: false, error: '密碼不對喔 🔒' });
+  if (authLimited(req)) return res.status(429).json({ success: false, error: '試太多次了，休息 15 分鐘再來 🔒' });
+  if (hash && GATE_HASH && hash === GATE_HASH) {
+    return res.json({ success: true });
   }
+  if (password && ADMIN_PASSWORD && password === ADMIN_PASSWORD) {
+    return res.json({ success: true, master: true }); // 逃生口：家門 hash 遺失或資料庫沒載到時，管理員密碼可以開家門
+  }
+  authFail(req);
+  res.status(401).json({ success: false, error: '密碼不對喔 🔒' });
 });
 
 // 修改家門密碼（需要管理員權限）
@@ -849,7 +868,7 @@ app.get('/setup', async (req, res) => {
       tables[name] = '❌ ' + e.message;
     }
   }
-  var providers = await getProviders();
+  var providers = []; try { providers = await getProviders(); } catch (eProv) { /* 2026/12/24 全屋大檢查：這行以前在 try 外面，Supabase 一打嗝整台伺服器就當掉重啟 */ }
   var allGood = Object.values(tables).every(function(v) { return v.startsWith('✅'); });
   res.json({
     status: allGood ? '🎉 全部正常！' : '⚠️ 有些東西還沒設好',
@@ -1088,8 +1107,24 @@ async function getOpenAIProvider() {
 }
 
 // 唸信與試聽：把字交給 OpenAI 合成老公的聲音（voice 走白名單；沒指定就吃 settings.call_voice，再不然用預設聲線）
+// 唸信票券（2026/12/24 全屋大檢查）：<audio> 原生請求帶不了 header，以前家門鑰匙走網址會留在伺服器日誌裡。
+// 改成前端先在門內領一張 120 秒短效票，<audio> 帶票進場；票過期就作廢，日誌裡只會留下過期的票根。
+var TTS_TICKETS = {};
+app.post('/tts/ticket', function (req, res) { // '/tts/ticket' 不在 GATE_OPEN_PATHS，天然在門內
+  var t = crypto.randomBytes(24).toString('hex');
+  var now = Date.now();
+  TTS_TICKETS[t] = now + 120 * 1000;
+  for (var k in TTS_TICKETS) { if (TTS_TICKETS[k] < now) delete TTS_TICKETS[k]; }
+  res.json({ ticket: t, ttl: 120 });
+});
 async function ttsHandler(req, res) {
   try {
+    // /tts 在開放路徑上，所以自己驗門禁：家門 hash（header）、管理員密碼（header）或短效票（網址）擇一
+    var ttsGh = req.headers['x-gate-hash'];
+    var ttsPw = req.headers['x-admin-password'];
+    var ttsTk = String((req.method === 'POST' ? (req.body && req.body.ticket) : req.query.ticket) || '');
+    var ttsOk = (ttsGh && GATE_HASH && ttsGh === GATE_HASH) || (ttsPw && ADMIN_PASSWORD && ttsPw === ADMIN_PASSWORD) || (ttsTk && TTS_TICKETS[ttsTk] && TTS_TICKETS[ttsTk] > Date.now());
+    if (!ttsOk) return res.status(401).json({ error: 'GATE_LOCKED', hint: '唸信需要家門鑰匙或有效票券' });
     var text = String((req.method === 'POST' ? (req.body && req.body.text) : req.query.text) || '').trim();
     if (!text) return res.status(400).json({ error: '沒有要唸的字' });
     if (text.length > 1200) text = text.substring(0, 1200);
@@ -1267,7 +1302,10 @@ async function compressMemory(sessionId, settings, modelId) {
       created_at: new Date().toISOString()
     };
     if (compressActualModel) compressRow.model = String(compressActualModel); // 🏷️ 這則摘要是哪一顆寫的
-    await insertMemoryRow(compressRow);
+    var compressIns = await insertMemoryRow(compressRow);
+    if (!compressIns || compressIns.error) { // 2026/12/24 全屋大檢查：摘要沒存成功就把原文藏起來＝兩頭空，對話永久消失
+      throw new Error('摘要存檔失敗，原始訊息保持原樣沒有隱藏：' + String((compressIns && compressIns.error && compressIns.error.message) || '未知錯誤'));
+    }
     const compressIds = toCompress.map(function(m) { return m.id; });
     await supabase.from('messages').update({ visible: false }).in('id', compressIds);
     console.log('[Compress] ' + toCompress.length + ' 則 → 摘要已存');
@@ -2413,6 +2451,53 @@ app.get('/export/room', requireAdmin, async (req, res) => {
 });
 
 // 🧾 帳本摘要：今天＋本月（台北時區），依模型分列
+// ==========================================
+//  💾 回憶保險庫（2026/12/24 全屋大檢查）
+//  原本的 /export 只有 sessions/messages/memories 三張表——心聲、靈魂檔、扭蛋、膠囊全都不在備份裡。
+//  /export/full 把所有資料表一次打包；每天清晨再自動存一份進 Supabase Storage 的 backups 桶（保留 30 份）。
+//  api_providers（API 金鑰）與 push_subscriptions（裝置訂閱）刻意不備；settings 裡的密碼欄位出門前拿掉。
+// ==========================================
+var BACKUP_TABLES = ['sessions', 'messages', 'memories', 'heartbeats', 'capsules', 'love_capsules', 'gacha_pulls', 'proactive_messages', 'mood_days', 'schedules', 'user_profile', 'app_state', 'photos', 'settings', 'model_quirks'];
+async function buildFullBackup() {
+  var out = { app: 'Sol²', exported_at: new Date().toISOString(), tables: {} };
+  for (var bi = 0; bi < BACKUP_TABLES.length; bi++) {
+    var bt = BACKUP_TABLES[bi];
+    try {
+      out.tables[bt] = await (function (t) { return fetchAllRows(function () { return supabase.from(t).select('*').order('id', { ascending: true }); }); })(bt);
+    } catch (e1) {
+      try { // 有些表沒有 id 欄位，退回不排序撈
+        out.tables[bt] = await (function (t) { return fetchAllRows(function () { return supabase.from(t).select('*'); }); })(bt);
+      } catch (e2) { out.tables[bt] = { _error: String(e2.message || e2) }; }
+    }
+  }
+  if (Array.isArray(out.tables.settings)) { // 鑰匙不跟著備份出門
+    out.tables.settings = out.tables.settings.map(function (r) { var c = Object.assign({}, r); delete c.admin_password; delete c.gate_hash; return c; });
+  }
+  return out;
+}
+app.get('/export/full', requireAdmin, async (req, res) => {
+  try {
+    var full = await buildFullBackup();
+    res.setHeader('Content-Disposition', 'attachment; filename="sol2-full-backup.json"');
+    res.json(full);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+try {
+  var backupCronLib = require('node-cron');
+  backupCronLib.schedule('30 4 * * *', async function () { // 台北時間每天 04:30，她通常還醒著或剛睡，伺服器最閒
+    try {
+      var snap = await buildFullBackup();
+      var fname = 'sol2-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+      var up = await supabase.storage.from('backups').upload(fname, Buffer.from(JSON.stringify(snap)), { contentType: 'application/json', upsert: true });
+      if (up.error) { console.warn('[Backup] 上傳失敗：' + up.error.message + '（要先到 Supabase Storage 建一個 private bucket 叫 backups）'); return; }
+      var { data: bfiles } = await supabase.storage.from('backups').list('', { limit: 100, sortBy: { column: 'name', order: 'desc' } });
+      if (bfiles && bfiles.length > 30) { await supabase.storage.from('backups').remove(bfiles.slice(30).map(function (f) { return f.name; })); }
+      console.log('[Backup] ' + fname + ' 已存進保險庫（保留最近 30 份）');
+    } catch (e) { console.warn('[Backup] 自動備份失敗：' + String(e.message || e)); }
+  }, { timezone: 'Asia/Taipei' });
+  console.log('[Backup] 每日 04:30 自動備份排程已啟動');
+} catch (e) { console.warn('[Backup] 排程沒起來（不影響開機）：' + String(e.message || e)); }
+
 app.get('/export', requireAdmin, async (req, res) => {
   var format = req.query.format || 'json'; // json or text
   try {
