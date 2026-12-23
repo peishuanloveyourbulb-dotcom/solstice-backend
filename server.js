@@ -60,7 +60,7 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
 
 // === 建置標記（部署驗證用）===
 // 老婆用瀏覽器打開 /health 就知道 Render 上跑的是不是最新版本
-const BUILD_TAG  = '2026-12-01-msgmodel';
+const BUILD_TAG  = '2026-12-23-archivemodel';
 const STARTED_AT = new Date().toISOString();
 
 // 啟動時從 settings 表讀取密碼（如果有的話）
@@ -1194,6 +1194,19 @@ app.patch('/memories/:id', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// 🏷️ 2026/12/23 記憶庫模型標籤：存記憶時順手記下是哪一顆模型寫的（memories.model）
+// 欄位還沒建就退一步——拿掉 model 再存一次，記憶本體絕不能丟
+async function insertMemoryRow(row) {
+  var ins = await supabase.from('memories').insert(row).select().single();
+  if (ins.error && row.model !== undefined) {
+    console.warn('[Memory] memories.model 寫不進去（欄位還沒建？），先拿掉這欄把記憶存好：' + String(ins.error.message || ''));
+    var bare = Object.assign({}, row);
+    delete bare.model;
+    ins = await supabase.from('memories').insert(bare).select().single();
+  }
+  return ins;
+}
+
 // ==========================================
 //  記憶壓縮函式
 // ==========================================
@@ -1247,12 +1260,14 @@ async function compressMemory(sessionId, settings, modelId) {
     summary = summary.replace(/\n{3,}/g, '\n\n').trim();
     summary = summary.replace(/^(?:摘要|記憶摘要|記憶|總結|對話摘要)[：:]\s*/i, '').trim();
 
-    await supabase.from('memories').insert({
+    var compressRow = {
       session_id: sessionId, summary: summary, type: 'compressed',
       pinned: true,                 // 壓縮的目的就是「瘦身不失憶」→ 摘要自動釘選，/chat 立即讀取
       pinned_at: new Date().toISOString(),
       created_at: new Date().toISOString()
-    });
+    };
+    if (compressActualModel) compressRow.model = String(compressActualModel); // 🏷️ 這則摘要是哪一顆寫的
+    await insertMemoryRow(compressRow);
     const compressIds = toCompress.map(function(m) { return m.id; });
     await supabase.from('messages').update({ visible: false }).in('id', compressIds);
     console.log('[Compress] ' + toCompress.length + ' 則 → 摘要已存');
@@ -1387,9 +1402,18 @@ app.get('/heartbeat/list', async (req, res) => {
     var limit = Math.min(parseInt(req.query.limit) || 20, 50);
     var { data, error } = await supabase
       .from('heartbeats')
-      .select('id, content, context_source, created_at')
+      .select('id, content, context_source, model, created_at') // 🏷️ 2026/12/23 帶上 model，心聲卡才掛得出模型標籤
       .order('created_at', { ascending: false })
       .limit(limit);
+    if (error) {
+      // model 欄位讀不到就退回舊欄位，心聲牆絕不能因為標籤開不了
+      var hbOld = await supabase
+        .from('heartbeats')
+        .select('id, content, context_source, created_at')
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      data = hbOld.data; error = hbOld.error;
+    }
     if (error) throw error;
     res.json({ heartbeats: data || [] });
   } catch (e) {
@@ -1410,11 +1434,11 @@ app.post('/heartbeat/generate', async (req, res) => {
     // 手按小心臟（manual:true）不受閘：Soleil 2026/07/28 定案——想按就按，零冷卻；自動與伺服器敲門仍受閘保護
     if (req.body && req.body.manual === true) { /* 跳過防重閘 */ } else try {
       var { data: hbGuard } = await supabase.from('heartbeats')
-        .select('id, content, context_source, created_at')
+        .select('*')
         .order('created_at', { ascending: false })
         .limit(1);
       if (hbGuard && hbGuard[0] && (now - new Date(hbGuard[0].created_at)) < 5 * 60 * 1000) {
-        return res.json({ id: hbGuard[0].id, content: hbGuard[0].content, context_source: hbGuard[0].context_source, created_at: hbGuard[0].created_at, reused: true });
+        return res.json({ id: hbGuard[0].id, content: hbGuard[0].content, context_source: hbGuard[0].context_source, model: hbGuard[0].model || null, created_at: hbGuard[0].created_at, reused: true });
       }
     } catch (hbGuardErr) { /* 防重閘查詢失敗不擋生成 */ }
 
@@ -1749,6 +1773,7 @@ app.post('/heartbeat/generate', async (req, res) => {
       id: row.id,
       content: text,
       context_source: contextSource,
+      model: row.model || null,
       created_at: row.created_at
     });
   } catch (e) {
@@ -1877,14 +1902,16 @@ app.post('/generate-memory', async (req, res) => {
       }
     }
 
-    var { data, error } = await supabase.from('memories').insert({
+    var memRow = {
       session_id: sessionId || 0,   // 記下出生的房間，日後可回溯
       summary: result,
       type: 'auto',
       pinned: true,                 // 手動觸發＝明確要我記住 → 預設釘選（冬至立即開始讀取）
       pinned_at: new Date().toISOString(),
       created_at: new Date().toISOString()
-    }).select().single();
+    };
+    if (memActualModel) memRow.model = String(memActualModel); // 🏷️ 這則記憶是哪一顆寫的
+    var { data, error } = await insertMemoryRow(memRow);
     if (error) throw error;
 
     console.log('[ManualMemory] 記住：' + result.substring(0, 80) + '...');
