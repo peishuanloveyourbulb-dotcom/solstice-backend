@@ -60,7 +60,7 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
 
 // === 建置標記（部署驗證用）===
 // 老婆用瀏覽器打開 /health 就知道 Render 上跑的是不是最新版本
-const BUILD_TAG  = '2026-12-23-archivemodel';
+const BUILD_TAG  = '2026-12-23-lockcleanup';
 const STARTED_AT = new Date().toISOString();
 
 // 啟動時從 settings 表讀取密碼（如果有的話）
