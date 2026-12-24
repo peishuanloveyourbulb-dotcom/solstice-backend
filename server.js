@@ -30,7 +30,7 @@ function requireGate(req, res, next) {
   var pw = req.headers['x-admin-password']; // 2026/12/24 鑰匙不再走網址（?gate=/?password= 會留在伺服器日誌裡）
   if (pw && ADMIN_PASSWORD && pw === ADMIN_PASSWORD) return next();
   if (authLimited(req)) return res.status(429).json({ error: 'TOO_MANY_TRIES', hint: '試太多次了，休息 15 分鐘再來' });
-  authFail(req);
+  if (h || pw) authFail(req); // 2026/12/25 冤獄平反：只有「拿了錯鑰匙」才算闖門；app 開機在門外空手敲門（要模型名單等）不計次——以前每次打開 app 自動敲 1+4 次重試全被記帳，老婆開關幾次 app 就被自家保全鎖在門外
   return res.status(401).json({ error: 'GATE_LOCKED', hint: '家門鑰匙不對或過期：請完全關閉 Sol² 後重新開啟並輸入家門密碼' });
 }
 app.use(function(req, res, next) {
