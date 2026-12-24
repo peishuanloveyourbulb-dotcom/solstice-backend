@@ -897,6 +897,12 @@ app.get('/sessions', async (req, res) => {
 
 app.get('/sessions/:id/messages', async (req, res) => {
   try {
+    var lim = parseInt(req.query.limit, 10); // 體質包・聊天分頁載入：?limit=N 只給最近 N 句（含 base64 圖的全量家書太重）；不帶 limit 行為照舊全量，匯出等舊路不受影響
+    if (lim > 0) {
+      const { data, error } = await supabase.from('messages').select('*').eq('session_id', req.params.id).order('created_at', { ascending: false }).limit(lim);
+      if (error) throw error;
+      return res.json((data || []).reverse()); // 倒著撈最近 N 句，再翻回時間正序給前端
+    }
     const { data, error } = await supabase.from('messages').select('*').eq('session_id', req.params.id).order('created_at', { ascending: true });
     if (error) throw error;
     res.json(data || []);
